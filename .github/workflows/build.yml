@@ -1,0 +1,187 @@
+name: Build Voxgram Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or auto-extract Voxgram project
+        id: find_root
+        run: |
+          if [ -f "package.json" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FOUND=$(find . -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1)
+          if [ -n "$FOUND" ]; then
+            DIR=$(dirname "$FOUND")
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "Found package.json in: $DIR"
+            exit 0
+          fi
+
+          ZIP_FILE=$(find . -maxdepth 2 -iname "*voxgram*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found archive $ZIP_FILE — extracting automatically..."
+            mkdir -p _extracted
+            unzip -o "$ZIP_FILE" -d _extracted
+            FOUND_ZIP=$(find _extracted -maxdepth 3 -name "package.json" | head -n 1)
+            if [ -n "$FOUND_ZIP" ]; then
+              DIR=$(dirname "$FOUND_ZIP")
+              echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+              echo "Extracted project root: $DIR"
+              exit 0
+            fi
+          fi
+
+          echo "ERROR: package.json и архив voxgram*.zip не найдены в репозитории!"
+          echo "Содержимое репозитория:"
+          find . -maxdepth 3 -not -path '*/.git*'
+          exit 1
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & bundle local MQTT
+        working-directory: ${{ steps.find_root.outputs.dir }}
+        run: |
+          npm install
+          mkdir -p www/vendor
+          if [ -f "node_modules/mqtt/dist/mqtt.min.js" ]; then
+            cp node_modules/mqtt/dist/mqtt.min.js www/vendor/mqtt.min.js
+            echo "Bundled local mqtt.min.js into www/vendor/"
+          fi
+
+      - name: Add Android platform & sync Capacitor
+        working-directory: ${{ steps.find_root.outputs.dir }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Generate Android icons (legacy + adaptive) from www/logo.png
+        working-directory: ${{ steps.find_root.outputs.dir }}
+        run: |
+          python3 -c "import PIL" 2>/dev/null || pip3 install --break-system-packages pillow || pip3 install pillow
+          python3 - << 'PY'
+          import os
+          from PIL import Image
+
+          src = "www/logo.png"
+          if not os.path.exists(src):
+              print("www/logo.png not found, skipping icons")
+              raise SystemExit(0)
+
+          im = Image.open(src).convert("RGBA")
+          res_dir = "android/app/src/main/res"
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          fg_sizes = {
+              "mipmap-mdpi": 108,
+              "mipmap-hdpi": 162,
+              "mipmap-xhdpi": 216,
+              "mipmap-xxhdpi": 324,
+              "mipmap-xxxhdpi": 432,
+          }
+
+          for folder, sz in sizes.items():
+              out_dir = os.path.join(res_dir, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              icon = im.resize((sz, sz), Image.Resampling.LANCZOS)
+              icon.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+              icon.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+
+              fsz = fg_sizes[folder]
+              fg = Image.new("RGBA", (fsz, fsz), (0, 0, 0, 0))
+              inner = int(fsz * 0.70)
+              resized = im.resize((inner, inner), Image.Resampling.LANCZOS)
+              off = (fsz - inner) // 2
+              fg.paste(resized, (off, off), resized)
+              fg.save(os.path.join(out_dir, "ic_launcher_foreground.png"), "PNG")
+
+          values_dir = os.path.join(res_dir, "values")
+          os.makedirs(values_dir, exist_ok=True)
+          with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0C0F18</color>\n</resources>\n')
+
+          anydpi = os.path.join(res_dir, "mipmap-anydpi-v26")
+          os.makedirs(anydpi, exist_ok=True)
+          adaptive_xml = '''<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          '''
+          for fname in ("ic_launcher.xml", "ic_launcher_round.xml"):
+              with open(os.path.join(anydpi, fname), "w", encoding="utf-8") as f:
+                  f.write(adaptive_xml)
+          print("Icons generated successfully!")
+          PY
+
+      - name: Patch AndroidManifest.xml with Camera, Mic, Vibrate & Network permissions
+        working-directory: ${{ steps.find_root.outputs.dir }}
+        run: |
+          python3 - << 'PY'
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              '<uses-permission android:name="android.permission.VIBRATE" />',
+          ]
+          missing = [p for p in perms if p not in content]
+          if missing:
+              insert = "\n    ".join(missing) + "\n"
+              content = content.replace("<application", insert + "    <application", 1)
+
+          if 'android:usesCleartextTraffic="true"' not in content:
+              content = content.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          with open(manifest, "w", encoding="utf-8") as f:
+              f.write(content)
+          print("AndroidManifest.xml patched!")
+          PY
+
+      - name: Make gradlew executable
+        working-directory: ${{ steps.find_root.outputs.dir }}
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.find_root.outputs.dir }}/android
+        run: ./gradlew assembleDebug
+
+      - name: Upload Voxgram APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Voxgram-debug-apk
+          path: ${{ steps.find_root.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          
